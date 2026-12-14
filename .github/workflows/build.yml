@@ -16,7 +16,9 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Build ESP32-C3 firmware
+        shell: bash
         run: |
+          . /opt/esp/idf/export.sh
           cd source/xiaozhi-esp32
           python3 scripts/release.py pocket-wall-e-c3 --name pocket-wall-e-c3-pocket-esp-ai-by-dipen-en
 
