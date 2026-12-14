@@ -1,0 +1,28 @@
+name: Build Pocket Wall-E C3 Firmware
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:release-v5.5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build ESP32-C3 firmware
+        run: |
+          cd source/xiaozhi-esp32
+          python3 scripts/release.py pocket-wall-e-c3 --name pocket-wall-e-c3-pocket-esp-ai-by-dipen-en
+
+      - name: Upload merged-binary.bin
+        uses: actions/upload-artifact@v4
+        with:
+          name: pocket-wall-e-c3-firmware
+          path: source/xiaozhi-esp32/build/merged-binary.bin
+          if-no-files-found: error
