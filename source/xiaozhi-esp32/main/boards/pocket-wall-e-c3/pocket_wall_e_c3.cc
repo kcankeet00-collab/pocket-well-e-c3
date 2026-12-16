@@ -7,6 +7,7 @@
 
 #include <driver/gpio.h>
 #include <driver/i2c_master.h>
+#include <driver/ledc.h>
 #include <esp_lcd_panel_ops.h>
 #include <esp_lcd_panel_vendor.h>
 #include <esp_log.h>
@@ -52,6 +53,10 @@ protected:
         }
 
         const int count = static_cast<int>(bytes_read / sizeof(int32_t));
+        if (count <= 0) {
+            return 0;
+        }
+
         std::vector<int32_t> filtered(count);
         int32_t peak = 1;
 
@@ -127,13 +132,19 @@ void PlayTonePcm(int freq_hz, int duration_ms) {
 
 class L298NMotorDriver {
 private:
+    static constexpr ledc_mode_t kPwmMode = LEDC_LOW_SPEED_MODE;
+    static constexpr ledc_timer_t kPwmTimer = LEDC_TIMER_0;
+    static constexpr int kPwmMaxDuty = 255;
+    static constexpr int kDefaultSpeedPercent = 40;  // ~40% speed (safe & smooth)
+
     esp_timer_handle_t stop_timer_ = nullptr;
     esp_timer_handle_t talk_gesture_timer_ = nullptr;
-    bool manual_moving_ = false;
-    bool talk_gesture_enabled_ = true;
-    bool gesture_flip_ = false;
+    std::atomic<bool> manual_moving_{false};
+    std::atomic<bool> talk_gesture_enabled_{true};
     std::atomic<bool> routine_running_{false};
     std::atomic<bool> routine_cancel_{false};
+    std::atomic<int> speed_duty_{(kDefaultSpeedPercent * kPwmMaxDuty) / 100};
+    bool gesture_flip_ = false;
 
     static void StopTimerCallback(void* arg) {
         auto* self = static_cast<L298NMotorDriver*>(arg);
@@ -145,23 +156,29 @@ private:
         self->OnTalkGestureTick();
     }
 
+    void SetChannelDuty(ledc_channel_t channel, int active) {
+        const uint32_t duty = active ? static_cast<uint32_t>(speed_duty_.load()) : 0;
+        ledc_set_duty(kPwmMode, channel, duty);
+        ledc_update_duty(kPwmMode, channel);
+    }
+
     void SetPins(int in1, int in2, int in3, int in4) {
-        gpio_set_level(MOTOR_IN1_GPIO, in1);
-        gpio_set_level(MOTOR_IN2_GPIO, in2);
-        gpio_set_level(MOTOR_IN3_GPIO, in3);
-        gpio_set_level(MOTOR_IN4_GPIO, in4);
+        SetChannelDuty(LEDC_CHANNEL_0, in1);
+        SetChannelDuty(LEDC_CHANNEL_1, in2);
+        SetChannelDuty(LEDC_CHANNEL_2, in3);
+        SetChannelDuty(LEDC_CHANNEL_3, in4);
     }
 
     void StopInternal(bool clear_manual) {
         if (clear_manual && stop_timer_ != nullptr) {
             esp_timer_stop(stop_timer_);
         }
-        manual_moving_ = false;
+        manual_moving_.store(false);
         SetPins(0, 0, 0, 0);
     }
 
     void ScheduleAutoStop(int duration_ms, bool is_manual) {
-        manual_moving_ = is_manual;
+        manual_moving_.store(is_manual);
         if (stop_timer_ == nullptr) {
             return;
         }
@@ -172,20 +189,20 @@ private:
     }
 
     void OnTalkGestureTick() {
-        if (!talk_gesture_enabled_ || manual_moving_ || routine_running_.load()) {
+        if (!talk_gesture_enabled_.load() || manual_moving_.load() || routine_running_.load()) {
             return;
         }
         if (Application::GetInstance().GetDeviceState() != kDeviceStateSpeaking) {
             return;
         }
-        // Subtle 55 ms micro-nudge while speaking so the robot feels alive
+        // Subtle 70 ms micro-nudge while speaking so the robot feels alive
         gesture_flip_ = !gesture_flip_;
         if (gesture_flip_) {
             SetPins(0, 1, 1, 0);
         } else {
             SetPins(1, 0, 0, 1);
         }
-        ScheduleAutoStop(55, false);
+        ScheduleAutoStop(70, false);
     }
 
     void ApplyRoutineAction(int action) {
@@ -210,16 +227,27 @@ private:
 
 public:
     void Initialize() {
-        gpio_config_t io_conf = {};
-        io_conf.intr_type = GPIO_INTR_DISABLE;
-        io_conf.mode = GPIO_MODE_OUTPUT;
-        io_conf.pin_bit_mask = (1ULL << MOTOR_IN1_GPIO) |
-                               (1ULL << MOTOR_IN2_GPIO) |
-                               (1ULL << MOTOR_IN3_GPIO) |
-                               (1ULL << MOTOR_IN4_GPIO);
-        io_conf.pull_down_en = GPIO_PULLDOWN_DISABLE;
-        io_conf.pull_up_en = GPIO_PULLUP_DISABLE;
-        ESP_ERROR_CHECK(gpio_config(&io_conf));
+        ledc_timer_config_t timer_conf = {};
+        timer_conf.speed_mode = kPwmMode;
+        timer_conf.duty_resolution = LEDC_TIMER_8_BIT;
+        timer_conf.timer_num = kPwmTimer;
+        timer_conf.freq_hz = 1000;
+        timer_conf.clk_cfg = LEDC_AUTO_CLK;
+        ESP_ERROR_CHECK(ledc_timer_config(&timer_conf));
+
+        const int gpios[4] = {MOTOR_IN1_GPIO, MOTOR_IN2_GPIO, MOTOR_IN3_GPIO, MOTOR_IN4_GPIO};
+        const ledc_channel_t channels[4] = {LEDC_CHANNEL_0, LEDC_CHANNEL_1, LEDC_CHANNEL_2, LEDC_CHANNEL_3};
+        for (int i = 0; i < 4; ++i) {
+            ledc_channel_config_t ch_conf = {};
+            ch_conf.gpio_num = gpios[i];
+            ch_conf.speed_mode = kPwmMode;
+            ch_conf.channel = channels[i];
+            ch_conf.intr_type = LEDC_INTR_DISABLE;
+            ch_conf.timer_sel = kPwmTimer;
+            ch_conf.duty = 0;
+            ch_conf.hpoint = 0;
+            ESP_ERROR_CHECK(ledc_channel_config(&ch_conf));
+        }
 
         StopInternal(true);
 
@@ -236,18 +264,29 @@ public:
         ESP_ERROR_CHECK(esp_timer_create(&gesture_args, &talk_gesture_timer_));
         ESP_ERROR_CHECK(esp_timer_start_periodic(talk_gesture_timer_, 2400000ULL));
 
-        ESP_LOGI(TAG, "L298N motor driver initialized on GPIO %d, %d, %d, %d",
-                 MOTOR_IN1_GPIO, MOTOR_IN2_GPIO, MOTOR_IN3_GPIO, MOTOR_IN4_GPIO);
+        ESP_LOGI(TAG, "L298N PWM motor driver initialized (GPIO %d, %d, %d, %d, speed %d%%)",
+                 MOTOR_IN1_GPIO, MOTOR_IN2_GPIO, MOTOR_IN3_GPIO, MOTOR_IN4_GPIO, kDefaultSpeedPercent);
+    }
+
+    void SetSpeedPercent(int percent) {
+        if (percent < 20) percent = 20;
+        if (percent > 100) percent = 100;
+        speed_duty_.store((percent * kPwmMaxDuty) / 100);
+        ESP_LOGI(TAG, "Motor speed set to %d%% (duty=%d)", percent, speed_duty_.load());
+    }
+
+    int GetSpeedPercent() const {
+        return (speed_duty_.load() * 100) / kPwmMaxDuty;
     }
 
     void SetTalkGestureEnabled(bool enabled) {
-        talk_gesture_enabled_ = enabled;
-        if (!enabled && !manual_moving_ && !routine_running_.load()) {
+        talk_gesture_enabled_.store(enabled);
+        if (!enabled && !manual_moving_.load() && !routine_running_.load()) {
             StopInternal(true);
         }
     }
 
-    bool IsTalkGestureEnabled() const { return talk_gesture_enabled_; }
+    bool IsTalkGestureEnabled() const { return talk_gesture_enabled_.load(); }
     bool IsRoutineRunning() const { return routine_running_.load(); }
 
     void CancelRoutine() {
@@ -304,7 +343,7 @@ public:
         routine_cancel_.store(false);
         routine_running_.store(true);
 
-        xTaskCreate([](void* arg) {
+        BaseType_t ok = xTaskCreate([](void* arg) {
             auto* c = static_cast<DanceCtx*>(arg);
             auto* drv = c->driver;
             Display* disp = c->display;
@@ -366,6 +405,12 @@ public:
             drv->routine_running_.store(false);
             vTaskDelete(nullptr);
         }, "robot_dance", 4096, ctx, 4, nullptr);
+
+        if (ok != pdPASS) {
+            delete ctx;
+            routine_running_.store(false);
+            ESP_LOGE(TAG, "Failed to start dance task");
+        }
     }
 
     void StartPatrol(Display* display) {
@@ -378,7 +423,7 @@ public:
         routine_cancel_.store(false);
         routine_running_.store(true);
 
-        xTaskCreate([](void* arg) {
+        BaseType_t ok = xTaskCreate([](void* arg) {
             auto* c = static_cast<PatrolCtx*>(arg);
             auto* drv = c->driver;
             Display* disp = c->display;
@@ -408,6 +453,12 @@ public:
             drv->routine_running_.store(false);
             vTaskDelete(nullptr);
         }, "robot_patrol", 4096, ctx, 4, nullptr);
+
+        if (ok != pdPASS) {
+            delete ctx;
+            routine_running_.store(false);
+            ESP_LOGE(TAG, "Failed to start patrol task");
+        }
     }
 
     void PlayMelody(const std::string& melody) {
@@ -415,7 +466,7 @@ public:
             std::string melody;
         };
         auto* ctx = new MelodyCtx{melody};
-        xTaskCreate([](void* arg) {
+        BaseType_t ok = xTaskCreate([](void* arg) {
             auto* c = static_cast<MelodyCtx*>(arg);
             std::string m = c->melody;
             delete c;
@@ -447,6 +498,11 @@ public:
             }
             vTaskDelete(nullptr);
         }, "robot_melody", 3072, ctx, 3, nullptr);
+
+        if (ok != pdPASS) {
+            delete ctx;
+            ESP_LOGE(TAG, "Failed to start melody task");
+        }
     }
 };
 
@@ -502,6 +558,35 @@ private:
                                          DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
     }
 
+    void PlayBootGreeting() {
+        xTaskCreate([](void* arg) {
+            auto* disp = static_cast<Display*>(arg);
+            vTaskDelay(pdMS_TO_TICKS(1400));
+
+            if (disp != nullptr) {
+                disp->SetEmotion("happy");
+                disp->SetChatMessage("assistant", "Hello Dipen Sir!");
+            }
+
+            static const MusicNote kBootJingle[] = {
+                {523, 120, 0},
+                {659, 120, 0},
+                {784, 120, 0},
+                {1047, 260, 0},
+            };
+            for (const auto& note : kBootJingle) {
+                PlayTonePcm(note.freq_hz, note.duration_ms);
+                vTaskDelay(pdMS_TO_TICKS(note.duration_ms + 30));
+            }
+
+            vTaskDelay(pdMS_TO_TICKS(1500));
+            if (disp != nullptr && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+                disp->SetEmotion("neutral");
+            }
+            vTaskDelete(nullptr);
+        }, "boot_greeting", 3072, display_, 3, nullptr);
+    }
+
     void InitializeMcpTools() {
         auto& mcp_server = McpServer::GetInstance();
 
@@ -509,29 +594,32 @@ private:
             "self.chassis.move",
             "Move the 2-wheel robot car using L298N motor driver.\n"
             "Supported actions:\n"
-            "- forward: Move forward a short step (or specify distance_cm up to 300 cm / 3 meters)\n"
-            "- backward: Move backward a short step (or specify distance_cm up to 300 cm / 3 meters)\n"
+            "- forward: Move forward a short step (or specify distance_cm)\n"
+            "- backward: Move backward a short step (or specify distance_cm)\n"
             "- turn_left: Turn strictly left in place (or specify angle_deg)\n"
             "- turn_right: Turn strictly right in place (or specify angle_deg)\n"
             "- stop: Stop immediately\n"
             "Optional distance_cm (1..300) for forward/backward, angle_deg (15..360) for turns, "
-            "or duration_ms (0 to keep moving until stop, -1 for default short step).",
+            "or duration_ms (0 to keep moving until stop, -1 for default short step, max 1000 ms).",
             PropertyList({
                 Property("action", kPropertyTypeString),
                 Property("distance_cm", kPropertyTypeInteger, -1, -1, 300),
                 Property("angle_deg", kPropertyTypeInteger, -1, -1, 360),
-                Property("duration_ms", kPropertyTypeInteger, -1, -1, 10000),
+                Property("duration_ms", kPropertyTypeInteger, -1, -1, 1000),
             }),
             [this](const PropertyList& properties) -> ReturnValue {
                 const std::string& action = properties["action"].value<std::string>();
                 int distance_cm = properties["distance_cm"].value<int>();
                 int angle_deg = properties["angle_deg"].value<int>();
                 int duration_ms = properties["duration_ms"].value<int>();
+                if (duration_ms > 1000) {
+                    duration_ms = 1000;
+                }
 
                 if (action == "forward") {
                     if (duration_ms < 0) {
                         duration_ms = (distance_cm > 0)
-                            ? std::min(10000, distance_cm * MOTOR_MS_PER_CM)
+                            ? std::min(1000, distance_cm * MOTOR_MS_PER_CM)
                             : 450;
                     }
                     motor_driver_.Forward(duration_ms);
@@ -539,7 +627,7 @@ private:
                 } else if (action == "backward") {
                     if (duration_ms < 0) {
                         duration_ms = (distance_cm > 0)
-                            ? std::min(10000, distance_cm * MOTOR_MS_PER_CM)
+                            ? std::min(1000, distance_cm * MOTOR_MS_PER_CM)
                             : 450;
                     }
                     motor_driver_.Backward(duration_ms);
@@ -547,7 +635,7 @@ private:
                 } else if (action == "turn_left") {
                     if (duration_ms < 0) {
                         duration_ms = (angle_deg > 0)
-                            ? std::min(5000, angle_deg * MOTOR_MS_PER_DEGREE)
+                            ? std::min(1000, angle_deg * MOTOR_MS_PER_DEGREE)
                             : 350;
                     }
                     motor_driver_.TurnLeft(duration_ms);
@@ -555,7 +643,7 @@ private:
                 } else if (action == "turn_right") {
                     if (duration_ms < 0) {
                         duration_ms = (angle_deg > 0)
-                            ? std::min(5000, angle_deg * MOTOR_MS_PER_DEGREE)
+                            ? std::min(1000, angle_deg * MOTOR_MS_PER_DEGREE)
                             : 350;
                     }
                     motor_driver_.TurnRight(duration_ms);
@@ -566,6 +654,18 @@ private:
                 }
 
                 return false;
+            });
+
+        mcp_server.AddTool(
+            "self.chassis.set_speed",
+            "Set the motor speed percentage (20 to 100). Lower values make the robot move slower.",
+            PropertyList({
+                Property("speed_percent", kPropertyTypeInteger, 40, 20, 100),
+            }),
+            [this](const PropertyList& properties) -> ReturnValue {
+                int speed = properties["speed_percent"].value<int>();
+                motor_driver_.SetSpeedPercent(speed);
+                return std::string("Motor speed set to ") + std::to_string(motor_driver_.GetSpeedPercent()) + "%";
             });
 
         mcp_server.AddTool(
@@ -661,6 +761,7 @@ public:
         InitializeDisplay();
         motor_driver_.Initialize();
         InitializeMcpTools();
+        PlayBootGreeting();
         ESP_LOGI(TAG, "Dipen Pocket AI (ESP32-C3 + L298N, buttonless) initialized");
     }
 
