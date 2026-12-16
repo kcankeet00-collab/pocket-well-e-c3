@@ -1,403 +1,137 @@
-#include "pocket_oled_display.h"
+#pragma once
 
-#include "assets/lang_config.h"
+#include <lvgl.h>
 
-#include <algorithm>
-#include <cstring>
+#include <cstdint>
+#include <string>
 
-namespace {
-// An original LVGL implementation inspired by the visual behavior documented by
-// FluxGarage RoboEyes: https://github.com/FluxGarage/RoboEyes
-constexpr uint32_t kAnimationPeriodMs = 40;
+#include "display/oled_display.h"
 
-void PrepareShape(lv_obj_t* object) {
-    lv_obj_remove_style_all(object);
-    lv_obj_clear_flag(object, LV_OBJ_FLAG_SCROLLABLE);
-}
+// Animated robot face (eyes + mouth) for the Pocket WALL-E OLED.
+// Designed for a 128x64 panel: 50 px of face on top, a 14 px text line below.
+class PocketOledDisplay : public OledDisplay {
+public:
+    enum class FaceMode : uint8_t {
+        kNeutral,
+        kListening,
+        kThinking,
+        kSpeaking,
+        kHappy,
+        kSad,
+        kAngry,
+        kSleepy,     // droopy eyes, still awake
+        kSleeping,   // eyes closed, floating "z Z", low frame rate
+        kSurprised,  // wide eyes, round mouth
+        kLaughing,   // squint + shake + big mouth
+        kLove,       // pulsing eyes + smile
+        kConfused,   // lopsided eyes, wandering gaze
+    };
 
-bool Contains(const char* text, const char* value) {
-    return text != nullptr && value != nullptr && std::strstr(text, value) != nullptr;
-}
+    PocketOledDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel, int width,
+                      int height, bool mirror_x, bool mirror_y);
+    ~PocketOledDisplay() override;
 
-int Ease(int current, int target) {
-    if (current == target) {
-        return current;
-    }
-    const int delta = target - current;
-    if (delta > 0) {
-        return current + std::max(1, delta / 3);
-    }
-    return current + std::min(-1, delta / 3);
-}
-}  // namespace
+    void SetupUI() override;
+    void SetStatus(const char* status) override;
+    void SetEmotion(const char* emotion) override;
+    void SetChatMessage(const char* role, const char* content) override;
+    void ClearChatMessages();  // keep `override` here if your original header had it
 
-PocketOledDisplay::PocketOledDisplay(esp_lcd_panel_io_handle_t panel_io,
-                                     esp_lcd_panel_handle_t panel, int width, int height,
-                                     bool mirror_x, bool mirror_y)
-    : OledDisplay(panel_io, panel, width, height, mirror_x, mirror_y) {}
+    // ---- New public API (all thread-safe, safe to call from MCP/motor tasks) ----
 
-PocketOledDisplay::~PocketOledDisplay() {
-    if (animation_timer_ != nullptr) {
-        lv_timer_delete(animation_timer_);
-        animation_timer_ = nullptr;
-    }
-    if (chat_line_ != nullptr) {
-        lv_obj_delete(chat_line_);
-        chat_line_ = nullptr;
-    }
-    if (face_layer_ != nullptr) {
-        lv_obj_delete(face_layer_);
-        face_layer_ = nullptr;
-        left_eye_ = nullptr;
-        right_eye_ = nullptr;
-        left_top_lid_ = nullptr;
-        right_top_lid_ = nullptr;
-        left_bottom_lid_ = nullptr;
-        right_bottom_lid_ = nullptr;
-        mouth_ = nullptr;
-        mouth_inner_ = nullptr;
-    }
-}
+    // Point the eyes somewhere. x/y are -100..100 (left/up are negative).
+    // Gaze is held for hold_ms, then idle wandering resumes. Wakes the robot.
+    void LookAt(int x_percent, int y_percent, uint32_t hold_ms = 2000);
+    void Blink();
+    void Wink();
+    // Accepts the same names as SetEmotion(), plus "listening"/"speaking"/"sleeping".
+    // Returns false if the name was not recognised (face is left neutral).
+    bool SetExpression(const char* name);
+    // Fall asleep after this much idle time in neutral. 0 disables auto-sleep.
+    void SetAutoSleep(uint32_t timeout_ms);
+    // Cancel sleep / reset the idle timer.
+    void WakeUp();
 
-void PocketOledDisplay::SetupUI() {
-    OledDisplay::SetupUI();
+private:
+    struct Timeout {
+        uint32_t until_ms = 0;
+        bool active = false;
+        void Start(uint32_t now, uint32_t duration_ms) {
+            until_ms = now + duration_ms;
+            active = true;
+        }
+        bool Active(uint32_t now) {
+            if (active && static_cast<int32_t>(now - until_ms) >= 0) {
+                active = false;
+            }
+            return active;
+        }
+    };
 
-    DisplayLockGuard lock(this);
-    auto* screen = lv_screen_active();
+    // Everything that gets drawn in one frame. The display is only touched when this
+    // changes, which keeps I2C traffic (and power) down while the face is still.
+    struct FaceFrame {
+        int left_x = 0, right_x = 0, left_y = 0, right_y = 0;
+        int left_h = 0, right_h = 0;
+        bool top_lids = false;
+        int left_tilt = 0, right_tilt = 0;
+        bool bottom_lids = false;
+        int mouth_x = 0, mouth_y = 0, mouth_w = 0, mouth_h = 0;
+        int zzz_step = 0;  // 0 = hidden
+        bool operator==(const FaceFrame&) const = default;
+    };
 
-    face_layer_ = lv_obj_create(screen);
-    PrepareShape(face_layer_);
-    lv_obj_set_style_bg_color(face_layer_, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(face_layer_, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(face_layer_, 0, 0);
-    lv_obj_set_style_radius(face_layer_, 0, 0);
-    lv_obj_set_style_pad_all(face_layer_, 0, 0);
+    static void AnimationTimerCallback(lv_timer_t* timer);
+    void HideBaseStatusBar(lv_obj_t* screen);
+    void ApplyLayout();
+    void UpdateAnimationFrame();
+    void ApplyFrame(const FaceFrame& frame);
+    void SetFaceMode(FaceMode mode, bool refresh = true);
+    bool ApplyEmotion(const char* emotion);
+    void NotifyActivity();
+    FaceMode FaceModeFromEmotion(const char* emotion) const;
+    uint32_t NextRandom();
 
-    left_eye_ = lv_obj_create(face_layer_);
-    right_eye_ = lv_obj_create(face_layer_);
-    left_top_lid_ = lv_obj_create(face_layer_);
-    right_top_lid_ = lv_obj_create(face_layer_);
-    left_bottom_lid_ = lv_obj_create(face_layer_);
-    right_bottom_lid_ = lv_obj_create(face_layer_);
-    mouth_ = lv_obj_create(face_layer_);
-    mouth_inner_ = lv_obj_create(face_layer_);
+    int screen_width_ = 128;
+    int screen_height_ = 64;
 
-    for (auto* eye : {left_eye_, right_eye_}) {
-        PrepareShape(eye);
-        lv_obj_set_style_bg_color(eye, lv_color_white(), 0);
-        lv_obj_set_style_bg_opa(eye, LV_OPA_COVER, 0);
-        lv_obj_set_style_radius(eye, 7, 0);
-    }
-    for (auto* lid : {left_top_lid_, right_top_lid_, left_bottom_lid_, right_bottom_lid_}) {
-        PrepareShape(lid);
-        lv_obj_set_style_bg_color(lid, lv_color_black(), 0);
-        lv_obj_set_style_bg_opa(lid, LV_OPA_COVER, 0);
-        lv_obj_set_style_radius(lid, 5, 0);
-        lv_obj_add_flag(lid, LV_OBJ_FLAG_HIDDEN);
-    }
+    lv_obj_t* face_layer_ = nullptr;
+    lv_obj_t* left_eye_ = nullptr;
+    lv_obj_t* right_eye_ = nullptr;
+    lv_obj_t* left_top_lid_ = nullptr;
+    lv_obj_t* right_top_lid_ = nullptr;
+    lv_obj_t* left_bottom_lid_ = nullptr;
+    lv_obj_t* right_bottom_lid_ = nullptr;
+    lv_obj_t* mouth_ = nullptr;
+    lv_obj_t* mouth_inner_ = nullptr;
+    lv_obj_t* zzz_label_ = nullptr;
+    lv_obj_t* chat_line_ = nullptr;
+    lv_timer_t* animation_timer_ = nullptr;
 
-    PrepareShape(mouth_);
-    lv_obj_set_style_bg_color(mouth_, lv_color_white(), 0);
-    lv_obj_set_style_bg_opa(mouth_, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(mouth_, 4, 0);
+    FaceMode face_mode_ = FaceMode::kNeutral;
+    bool has_chat_text_ = false;
+    std::string last_status_;
 
-    PrepareShape(mouth_inner_);
-    lv_obj_set_style_bg_color(mouth_inner_, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(mouth_inner_, LV_OPA_COVER, 0);
-    lv_obj_set_style_radius(mouth_inner_, 2, 0);
-    lv_obj_add_flag(mouth_inner_, LV_OBJ_FLAG_HIDDEN);
+    uint32_t animation_tick_ = 0;
+    uint32_t random_state_ = 2463534242U;
 
-    chat_line_ = lv_label_create(screen);
-    lv_obj_set_pos(chat_line_, 0, 50);
-    lv_obj_set_size(chat_line_, 128, 14);
-    lv_obj_set_style_bg_color(chat_line_, lv_color_black(), 0);
-    lv_obj_set_style_bg_opa(chat_line_, LV_OPA_COVER, 0);
-    lv_obj_set_style_text_color(chat_line_, lv_color_white(), 0);
-    lv_obj_set_style_text_align(chat_line_, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_set_style_pad_left(chat_line_, 2, 0);
-    lv_obj_set_style_pad_right(chat_line_, 2, 0);
-    lv_label_set_long_mode(chat_line_, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    lv_label_set_text(chat_line_, "");
+    int current_eye_height_ = 28;        // left eye
+    int current_right_eye_height_ = 28;  // right eye (differs while winking / confused)
+    int current_mouth_width_ = 22;
+    int current_mouth_height_ = 3;
+    int current_look_x_ = 0;
+    int current_look_y_ = 0;
+    int target_look_x_ = 0;
+    int target_look_y_ = 0;
 
-    ApplyLayout();
-    lv_obj_move_foreground(chat_line_);
-    animation_timer_ = lv_timer_create(AnimationTimerCallback, kAnimationPeriodMs, this);
-}
+    uint32_t next_blink_ms_ = 0;
+    uint32_t next_idle_ms_ = 0;
+    uint32_t last_activity_ms_ = 0;
+    uint32_t auto_sleep_ms_ = 60000;
+    Timeout blink_;
+    Timeout wink_;
+    Timeout look_hold_;
+    bool was_holding_look_ = false;
 
-void PocketOledDisplay::SetStatus(const char* status) {
-    OledDisplay::SetStatus(status);
-    DisplayLockGuard lock(this);
-
-    if (status == nullptr) {
-        return;
-    }
-    if (std::strcmp(status, Lang::Strings::LISTENING) == 0) {
-        SetFaceMode(FaceMode::kListening);
-    } else if (std::strcmp(status, Lang::Strings::SPEAKING) == 0) {
-        SetFaceMode(FaceMode::kSpeaking);
-    } else if (std::strcmp(status, Lang::Strings::CONNECTING) == 0 || Contains(status, "Đang") ||
-               Contains(status, "đang")) {
-        SetFaceMode(FaceMode::kThinking);
-    } else if (std::strcmp(status, Lang::Strings::STANDBY) == 0) {
-        SetFaceMode(FaceMode::kNeutral);
-    }
-    if (!has_chat_text_ && chat_line_ != nullptr) {
-        lv_label_set_text(chat_line_, status);
-    }
-}
-
-void PocketOledDisplay::SetEmotion(const char* emotion) {
-    OledDisplay::SetEmotion(emotion);
-    DisplayLockGuard lock(this);
-    SetFaceMode(FaceModeFromEmotion(emotion));
-}
-
-void PocketOledDisplay::SetChatMessage(const char* role, const char* content) {
-    DisplayLockGuard lock(this);
-
-    has_chat_text_ = content != nullptr && content[0] != '\0';
-    if (chat_line_ != nullptr) {
-        lv_label_set_text(chat_line_, has_chat_text_ ? content : "");
-    }
-    if (has_chat_text_ && role != nullptr && std::strcmp(role, "assistant") == 0 &&
-        face_mode_ == FaceMode::kNeutral) {
-        SetFaceMode(FaceMode::kSpeaking);
-    }
-}
-
-void PocketOledDisplay::ClearChatMessages() {
-    DisplayLockGuard lock(this);
-    has_chat_text_ = false;
-    if (chat_line_ != nullptr) {
-        lv_label_set_text(chat_line_, "");
-    }
-}
-
-void PocketOledDisplay::AnimationTimerCallback(lv_timer_t* timer) {
-    auto* display = static_cast<PocketOledDisplay*>(lv_timer_get_user_data(timer));
-    if (display != nullptr) {
-        display->UpdateAnimationFrame();
-    }
-}
-
-void PocketOledDisplay::ApplyLayout() {
-    if (face_layer_ == nullptr) {
-        return;
-    }
-
-    lv_obj_set_pos(face_layer_, 0, 0);
-    lv_obj_set_size(face_layer_, 128, 50);
-    lv_obj_set_style_radius(left_eye_, 7, 0);
-    lv_obj_set_style_radius(right_eye_, 7, 0);
-    current_eye_height_ = std::min(current_eye_height_, 28);
-    lv_obj_move_foreground(face_layer_);
-    if (chat_line_ != nullptr) {
-        lv_obj_move_foreground(chat_line_);
-    }
-    UpdateAnimationFrame();
-}
-
-void PocketOledDisplay::UpdateAnimationFrame() {
-    if (face_layer_ == nullptr) {
-        return;
-    }
-    ++animation_tick_;
-
-    constexpr int face_width = 128;
-    constexpr int eye_width = 40;
-    constexpr int eye_height = 28;
-    constexpr int eye_gap = 14;
-    const int pair_width = eye_width * 2 + eye_gap;
-    const int base_x = (face_width - pair_width) / 2;
-    const int base_y = 4;
-    constexpr int max_look_x = 6;
-    constexpr int max_look_y = 3;
-
-    if (animation_tick_ >= next_blink_tick_) {
-        blink_until_tick_ = animation_tick_ + 3;
-        next_blink_tick_ = animation_tick_ + 70 + (NextRandom() % 100);
-    }
-    const bool blink = animation_tick_ < blink_until_tick_;
-
-    if (animation_tick_ >= next_idle_tick_ && face_mode_ == FaceMode::kNeutral) {
-        target_look_x_ = static_cast<int>(NextRandom() % (max_look_x * 2 + 1)) - max_look_x;
-        target_look_y_ = static_cast<int>(NextRandom() % (max_look_y * 2 + 1)) - max_look_y;
-        next_idle_tick_ = animation_tick_ + 45 + (NextRandom() % 75);
-    }
-
-    if (face_mode_ == FaceMode::kListening) {
-        target_look_x_ = 0;
-        target_look_y_ = ((animation_tick_ / 8) % 2 == 0) ? -2 : 1;
-    } else if (face_mode_ == FaceMode::kThinking) {
-        target_look_x_ = max_look_x;
-        target_look_y_ = -max_look_y;
-    } else if (face_mode_ == FaceMode::kAngry) {
-        target_look_x_ = 0;
-        target_look_y_ = 2;
-    } else if (face_mode_ == FaceMode::kSpeaking || face_mode_ == FaceMode::kHappy) {
-        target_look_x_ = 0;
-        target_look_y_ = 0;
-    }
-
-    current_look_x_ = Ease(current_look_x_, target_look_x_);
-    current_look_y_ = Ease(current_look_y_, target_look_y_);
-
-    int target_height = eye_height;
-    if (blink) {
-        target_height = 2;
-    } else if (face_mode_ == FaceMode::kSleepy) {
-        target_height = 6;
-    } else if (face_mode_ == FaceMode::kListening) {
-        target_height = eye_height + 2;
-    }
-    current_eye_height_ = Ease(current_eye_height_, target_height);
-
-    int animation_x = 0;
-    int animation_y = 0;
-    if (face_mode_ == FaceMode::kSpeaking) {
-        animation_y = ((animation_tick_ / 3) % 2 == 0) ? -1 : 1;
-    } else if (face_mode_ == FaceMode::kThinking) {
-        animation_x = ((animation_tick_ / 4) % 2 == 0) ? -1 : 1;
-    }
-
-    const int left_x = base_x + current_look_x_ + animation_x;
-    const int right_x = left_x + eye_width + eye_gap;
-    const int eye_y =
-        base_y + (eye_height - current_eye_height_) / 2 + current_look_y_ + animation_y;
-
-    lv_obj_set_pos(left_eye_, left_x, eye_y);
-    lv_obj_set_size(left_eye_, eye_width, current_eye_height_);
-    lv_obj_set_pos(right_eye_, right_x, eye_y);
-    lv_obj_set_size(right_eye_, eye_width, current_eye_height_);
-
-    for (auto* lid : {left_top_lid_, right_top_lid_, left_bottom_lid_, right_bottom_lid_}) {
-        lv_obj_add_flag(lid, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_style_transform_rotation(lid, 0, 0);
-    }
-
-    constexpr int lid_height = 8;
-    if (!blink && (face_mode_ == FaceMode::kAngry || face_mode_ == FaceMode::kSad)) {
-        const bool angry = face_mode_ == FaceMode::kAngry;
-        const int lid_width = eye_width + 8;
-        lv_obj_remove_flag(left_top_lid_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_remove_flag(right_top_lid_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_pos(left_top_lid_, left_x - 4, eye_y - 2);
-        lv_obj_set_size(left_top_lid_, lid_width, lid_height);
-        lv_obj_set_pos(right_top_lid_, right_x - 4, eye_y - 2);
-        lv_obj_set_size(right_top_lid_, lid_width, lid_height);
-        lv_obj_set_style_transform_rotation(left_top_lid_, angry ? -140 : 140, 0);
-        lv_obj_set_style_transform_rotation(right_top_lid_, angry ? 140 : -140, 0);
-    }
-
-    if (!blink && (face_mode_ == FaceMode::kHappy || face_mode_ == FaceMode::kSpeaking)) {
-        constexpr int cover_height = 13;
-        lv_obj_remove_flag(left_bottom_lid_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_remove_flag(right_bottom_lid_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_pos(left_bottom_lid_, left_x - 2,
-                       eye_y + current_eye_height_ - cover_height / 2);
-        lv_obj_set_size(left_bottom_lid_, eye_width + 4, cover_height);
-        lv_obj_set_pos(right_bottom_lid_, right_x - 2,
-                       eye_y + current_eye_height_ - cover_height / 2);
-        lv_obj_set_size(right_bottom_lid_, eye_width + 4, cover_height);
-    }
-
-    // Talking-reactive robot mouth below the eyes (y = 35..48)
-    int target_mouth_w = 22;
-    int target_mouth_h = 3;
-    int mouth_offset_x = current_look_x_ / 2;
-    int mouth_offset_y = 0;
-
-    if (face_mode_ == FaceMode::kSpeaking) {
-        static constexpr int kSpeakHeights[] = {3, 8, 11, 5, 10, 4, 9, 6};
-        static constexpr int kSpeakWidths[] = {20, 28, 32, 22, 34, 24, 30, 26};
-        const uint32_t step = (animation_tick_ / 2 + (NextRandom() % 2)) % 8;
-        target_mouth_h = kSpeakHeights[step];
-        target_mouth_w = kSpeakWidths[step];
-        mouth_offset_x = 0;
-        mouth_offset_y = (animation_tick_ % 4 == 0) ? -1 : 0;
-    } else if (face_mode_ == FaceMode::kHappy) {
-        target_mouth_w = 32;
-        target_mouth_h = 8;
-        mouth_offset_x = 0;
-        mouth_offset_y = ((animation_tick_ / 5) % 2 == 0) ? -1 : 0;
-    } else if (face_mode_ == FaceMode::kListening) {
-        target_mouth_w = 12;
-        target_mouth_h = ((animation_tick_ / 6) % 2 == 0) ? 7 : 5;
-        mouth_offset_x = 0;
-    } else if (face_mode_ == FaceMode::kThinking) {
-        target_mouth_w = 16;
-        target_mouth_h = 3;
-        mouth_offset_x = ((animation_tick_ / 5) % 2 == 0) ? -3 : 3;
-    } else if (face_mode_ == FaceMode::kSad) {
-        target_mouth_w = 16;
-        target_mouth_h = 3;
-        mouth_offset_y = 1;
-    } else if (face_mode_ == FaceMode::kAngry) {
-        target_mouth_w = 28;
-        target_mouth_h = 4;
-    } else if (face_mode_ == FaceMode::kSleepy) {
-        target_mouth_w = 10;
-        target_mouth_h = 2;
-    }
-
-    current_mouth_width_ = Ease(current_mouth_width_, target_mouth_w);
-    current_mouth_height_ = Ease(current_mouth_height_, target_mouth_h);
-
-    const int mouth_x = (face_width - current_mouth_width_) / 2 + mouth_offset_x;
-    const int mouth_y = 41 - current_mouth_height_ / 2 + mouth_offset_y;
-    lv_obj_set_pos(mouth_, mouth_x, mouth_y);
-    lv_obj_set_size(mouth_, current_mouth_width_, current_mouth_height_);
-    lv_obj_set_style_radius(mouth_, current_mouth_height_ >= 6 ? 5 : 2, 0);
-
-    if (current_mouth_height_ >= 6 && current_mouth_width_ >= 10) {
-        const int inner_w = current_mouth_width_ - 6;
-        const int inner_h = current_mouth_height_ - 4;
-        const int inner_x = mouth_x + 3;
-        const int inner_y = (face_mode_ == FaceMode::kHappy) ? (mouth_y + 1) : (mouth_y + 2);
-        lv_obj_remove_flag(mouth_inner_, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_set_pos(mouth_inner_, inner_x, inner_y);
-        lv_obj_set_size(mouth_inner_, inner_w, inner_h);
-    } else {
-        lv_obj_add_flag(mouth_inner_, LV_OBJ_FLAG_HIDDEN);
-    }
-}
-
-void PocketOledDisplay::SetFaceMode(FaceMode mode) {
-    face_mode_ = mode;
-    if (mode != FaceMode::kNeutral) {
-        target_look_x_ = 0;
-        target_look_y_ = 0;
-    }
-    UpdateAnimationFrame();
-}
-
-PocketOledDisplay::FaceMode PocketOledDisplay::FaceModeFromEmotion(const char* emotion) const {
-    if (emotion == nullptr) {
-        return FaceMode::kNeutral;
-    }
-    if (Contains(emotion, "happy") || Contains(emotion, "laugh") || Contains(emotion, "lov") ||
-        Contains(emotion, "wink") || Contains(emotion, "confident")) {
-        return FaceMode::kHappy;
-    }
-    if (Contains(emotion, "sad") || Contains(emotion, "cry")) {
-        return FaceMode::kSad;
-    }
-    if (Contains(emotion, "angry") || Contains(emotion, "rage")) {
-        return FaceMode::kAngry;
-    }
-    if (Contains(emotion, "sleep") || Contains(emotion, "tired")) {
-        return FaceMode::kSleepy;
-    }
-    if (Contains(emotion, "think") || Contains(emotion, "confused")) {
-        return FaceMode::kThinking;
-    }
-    if (Contains(emotion, "surpris")) {
-        return FaceMode::kListening;
-    }
-    return FaceMode::kNeutral;
-}
-
-uint32_t PocketOledDisplay::NextRandom() {
-    random_state_ = random_state_ * 1664525U + 1013904223U;
-    return random_state_;
-}
+    FaceFrame last_frame_;
+};
