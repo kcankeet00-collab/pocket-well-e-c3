@@ -559,13 +559,22 @@ private:
     }
 
     void PlayBootGreeting() {
+        // Show "Hello Dipen Sir!" immediately at 0 ms before Wi-Fi status can draw
+        if (display_ != nullptr) {
+            display_->SetEmotion("happy");
+            display_->SetChatMessage("assistant", "Hello Dipen Sir!");
+        }
+
         xTaskCreate([](void* arg) {
             auto* disp = static_cast<Display*>(arg);
-            vTaskDelay(pdMS_TO_TICKS(1400));
+            const int64_t start_us = esp_timer_get_time();
 
-            if (disp != nullptr) {
-                disp->SetEmotion("happy");
-                disp->SetChatMessage("assistant", "Hello Dipen Sir!");
+            // Wait until AudioService is initialized before playing the startup chime
+            for (int i = 0; i < 30; ++i) {
+                if (Application::GetInstance().GetDeviceState() != kDeviceStateUnknown) {
+                    break;
+                }
+                vTaskDelay(pdMS_TO_TICKS(50));
             }
 
             static const MusicNote kBootJingle[] = {
@@ -579,9 +588,17 @@ private:
                 vTaskDelay(pdMS_TO_TICKS(note.duration_ms + 30));
             }
 
-            vTaskDelay(pdMS_TO_TICKS(1500));
-            if (disp != nullptr && Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
-                disp->SetEmotion("neutral");
+            // Ensure total greeting duration is ~2 seconds, then clear cleanly
+            const int64_t elapsed_ms = (esp_timer_get_time() - start_us) / 1000;
+            if (elapsed_ms < 2000) {
+                vTaskDelay(pdMS_TO_TICKS(static_cast<uint32_t>(2000 - elapsed_ms)));
+            }
+
+            if (disp != nullptr) {
+                disp->ClearChatMessages();
+                if (Application::GetInstance().GetDeviceState() == kDeviceStateIdle) {
+                    disp->SetEmotion("neutral");
+                }
             }
             vTaskDelete(nullptr);
         }, "boot_greeting", 3072, display_, 3, nullptr);
