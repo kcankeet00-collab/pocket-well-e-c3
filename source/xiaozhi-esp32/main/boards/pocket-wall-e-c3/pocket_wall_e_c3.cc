@@ -135,7 +135,7 @@ private:
     static constexpr ledc_mode_t kPwmMode = LEDC_LOW_SPEED_MODE;
     static constexpr ledc_timer_t kPwmTimer = LEDC_TIMER_0;
     static constexpr int kPwmMaxDuty = 255;
-    static constexpr int kDefaultSpeedPercent = 40;  // ~40% speed (safe & smooth)
+    static constexpr int kDefaultSpeedPercent = 50;  // Udated to ~50% speed
 
     esp_timer_handle_t stop_timer_ = nullptr;
     esp_timer_handle_t talk_gesture_timer_ = nullptr;
@@ -631,7 +631,7 @@ private:
             "self.chassis.set_speed",
             "Set the motor speed percentage (20 to 100). Lower values make the robot move slower.",
             PropertyList({
-                Property("speed_percent", kPropertyTypeInteger, 40, 20, 100),
+                Property("speed_percent", kPropertyTypeInteger, 50, 20, 100), // Updated default to 50
             }),
             [this](const PropertyList& properties) -> ReturnValue {
                 int speed = properties["speed_percent"].value<int>();
@@ -715,14 +715,13 @@ protected:
     void OnNetworkEvent(NetworkEvent event, const std::string& data = "") override {
         WifiBoard::OnNetworkEvent(event, data);
         if (event == NetworkEvent::WifiConfigModeEnter) {
-            // Ensure ESP32-C3 SuperMini AP is immediately visible on mobile phones
             esp_wifi_set_ps(WIFI_PS_NONE);
             esp_wifi_set_max_tx_power(52);  // 13 dBm prevents C3 SuperMini RF/LDO brownout
             esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
             esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
         } else if (event == NetworkEvent::Connecting || event == NetworkEvent::Connected) {
             esp_wifi_set_ps(WIFI_PS_NONE);
-            esp_wifi_set_max_tx_power(52);
+            esp_wifi_set_max_tx_power(52); // Ensure max TX power is locked preventing brownout
         }
     }
 
