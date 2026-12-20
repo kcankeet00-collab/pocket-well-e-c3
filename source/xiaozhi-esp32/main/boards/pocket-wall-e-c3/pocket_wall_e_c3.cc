@@ -137,7 +137,7 @@ void PlayTonePcm(int freq_hz, int duration_ms) {
     }
     Application::GetInstance().GetAudioService().PlayPcm(pcm.data(), pcm.size(), kSampleRate);
 }
-Instructions (do not copy this line into the file): paste the code block below straight after the code block above.
+
 class L298NMotorDriver {
 private:
     static constexpr ledc_mode_t kPwmMode = LEDC_LOW_SPEED_MODE;
@@ -540,6 +540,7 @@ private:
         ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel_, true));
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
 
+        // The header expects 6 arguments: (io, panel, width, height, mirror_x, mirror_y).
         display_ = new PocketOledDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT, false, false);
     }
 
