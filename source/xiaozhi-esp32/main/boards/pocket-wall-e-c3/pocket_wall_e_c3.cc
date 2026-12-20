@@ -1,3 +1,4 @@
+
 #include "application.h"
 #include "audio/codecs/no_audio_codec.h"
 #include "config.h"
@@ -26,17 +27,22 @@
 
 #define TAG "DipenPocketAI"
 
+#ifndef MOTOR_MS_PER_CM
+#define MOTOR_MS_PER_CM 30
+#endif
+#ifndef MOTOR_MS_PER_DEGREE
+#define MOTOR_MS_PER_DEGREE 5
+#endif
+
 namespace {
 
-// The C3 has one I2S controller, so the INMP441 and MAX98357A share BCLK/WS.
-// Run both directions at 24 kHz, then let AudioService resample microphone audio
-// to WakeNet/cloud's 16 kHz. A small digital gain compensates for the INMP441
-// sitting behind the pocket enclosure without making ordinary speech clip.
 class PocketAudioCodec : public NoAudioCodecDuplex {
 private:
     int32_t previous_input_ = 0;
     int32_t previous_output_ = 0;
     int32_t gain_q12_ = 4096;
+    std::vector<int32_t> raw_;
+    std::vector<int32_t> filtered_;
 
 public:
     PocketAudioCodec(int sample_rate, gpio_num_t bclk, gpio_num_t ws,
@@ -45,9 +51,15 @@ public:
 
 protected:
     int Read(int16_t* dest, int samples) override {
-        std::vector<int32_t> raw(samples);
+        if (samples <= 0) {
+            return 0;
+        }
+        if (static_cast<int>(raw_.size()) < samples) {
+            raw_.resize(samples);
+            filtered_.resize(samples);
+        }
         size_t bytes_read = 0;
-        if (i2s_channel_read(rx_handle_, raw.data(), raw.size() * sizeof(int32_t),
+        if (i2s_channel_read(rx_handle_, raw_.data(), samples * sizeof(int32_t),
                              &bytes_read, 200) != ESP_OK) {
             return 0;
         }
@@ -57,16 +69,14 @@ protected:
             return 0;
         }
 
-        std::vector<int32_t> filtered(count);
         int32_t peak = 1;
-
         for (int i = 0; i < count; ++i) {
-            const int32_t input = raw[i] >> 14;
+            const int32_t input = raw_[i] >> 14;
             const int32_t high_pass = input - previous_input_ +
                 static_cast<int32_t>((static_cast<int64_t>(previous_output_) * 32604) >> 15);
             previous_input_ = input;
             previous_output_ = high_pass;
-            filtered[i] = high_pass;
+            filtered_[i] = high_pass;
             const int32_t magnitude = high_pass < 0 ? -high_pass : high_pass;
             if (magnitude > peak) {
                 peak = magnitude;
@@ -84,7 +94,7 @@ protected:
 
         for (int i = 0; i < count; ++i) {
             const int32_t amplified = static_cast<int32_t>(
-                (static_cast<int64_t>(filtered[i]) * gain_q12_) >> 12);
+                (static_cast<int64_t>(filtered_[i]) * gain_q12_) >> 12);
             if (amplified > INT16_MAX) {
                 dest[i] = INT16_MAX;
             } else if (amplified < INT16_MIN) {
@@ -113,7 +123,7 @@ void PlayTonePcm(int freq_hz, int duration_ms) {
     std::vector<int16_t> pcm(total_samples, 0);
     if (freq_hz > 0) {
         const double phase_step = (2.0 * 3.14159265358979323846 * freq_hz) / kSampleRate;
-        const int fade_samples = std::min(total_samples / 6, 160);
+        const int fade_samples = std::max(1, std::min(total_samples / 6, 160));
         for (int i = 0; i < total_samples; ++i) {
             double env = 1.0;
             if (i < fade_samples) {
@@ -121,7 +131,6 @@ void PlayTonePcm(int freq_hz, int duration_ms) {
             } else if (i > total_samples - fade_samples) {
                 env = static_cast<double>(total_samples - i) / fade_samples;
             }
-            // Warm square-like chiptune blend (fundamental + 3rd harmonic)
             const double p = i * phase_step;
             const double wave = std::sin(p) + 0.30 * std::sin(3.0 * p);
             pcm[i] = static_cast<int16_t>(wave * 7500.0 * env);
@@ -129,13 +138,13 @@ void PlayTonePcm(int freq_hz, int duration_ms) {
     }
     Application::GetInstance().GetAudioService().PlayPcm(pcm.data(), pcm.size(), kSampleRate);
 }
-
+Part 2: paste this directly after Part 1 (same file, continue below PlayTonePcm).
 class L298NMotorDriver {
 private:
     static constexpr ledc_mode_t kPwmMode = LEDC_LOW_SPEED_MODE;
     static constexpr ledc_timer_t kPwmTimer = LEDC_TIMER_0;
     static constexpr int kPwmMaxDuty = 255;
-    static constexpr int kDefaultSpeedPercent = 50;  // 50% default speed
+    static constexpr int kDefaultSpeedPercent = 50;
 
     esp_timer_handle_t stop_timer_ = nullptr;
     esp_timer_handle_t talk_gesture_timer_ = nullptr;
@@ -144,16 +153,14 @@ private:
     std::atomic<bool> routine_running_{false};
     std::atomic<bool> routine_cancel_{false};
     std::atomic<int> speed_duty_{(kDefaultSpeedPercent * kPwmMaxDuty) / 100};
-    bool gesture_flip_ = false;
+    std::atomic<bool> gesture_flip_{false};
 
     static void StopTimerCallback(void* arg) {
-        auto* self = static_cast<L298NMotorDriver*>(arg);
-        self->StopInternal(false);
+        static_cast<L298NMotorDriver*>(arg)->StopInternal(false);
     }
 
     static void TalkGestureTimerCallback(void* arg) {
-        auto* self = static_cast<L298NMotorDriver*>(arg);
-        self->OnTalkGestureTick();
+        static_cast<L298NMotorDriver*>(arg)->OnTalkGestureTick();
     }
 
     void SetChannelDuty(ledc_channel_t channel, int active) {
@@ -184,7 +191,7 @@ private:
         }
         esp_timer_stop(stop_timer_);
         if (duration_ms > 0) {
-            ESP_ERROR_CHECK(esp_timer_start_once(stop_timer_, static_cast<uint64_t>(duration_ms) * 1000ULL));
+            esp_timer_start_once(stop_timer_, static_cast<uint64_t>(duration_ms) * 1000ULL);
         }
     }
 
@@ -195,9 +202,9 @@ private:
         if (Application::GetInstance().GetDeviceState() != kDeviceStateSpeaking) {
             return;
         }
-        // Subtle 70 ms micro-nudge while speaking so the robot feels alive
-        gesture_flip_ = !gesture_flip_;
-        if (gesture_flip_) {
+        const bool flip = !gesture_flip_.load();
+        gesture_flip_.store(flip);
+        if (flip) {
             SetPins(0, 1, 1, 0);
         } else {
             SetPins(1, 0, 0, 1);
@@ -207,21 +214,11 @@ private:
 
     void ApplyRoutineAction(int action) {
         switch (action) {
-            case 1:  // Forward
-                SetPins(1, 0, 1, 0);
-                break;
-            case 2:  // Backward
-                SetPins(0, 1, 0, 1);
-                break;
-            case 3:  // Turn Left
-                SetPins(0, 1, 1, 0);
-                break;
-            case 4:  // Turn Right
-                SetPins(1, 0, 0, 1);
-                break;
-            default:  // Stop
-                SetPins(0, 0, 0, 0);
-                break;
+            case 1: SetPins(1, 0, 1, 0); break;  // Forward
+            case 2: SetPins(0, 1, 0, 1); break;  // Backward
+            case 3: SetPins(0, 1, 1, 0); break;  // Turn Left
+            case 4: SetPins(1, 0, 0, 1); break;  // Turn Right
+            default: SetPins(0, 0, 0, 0); break;
         }
     }
 
@@ -249,13 +246,13 @@ public:
             ESP_ERROR_CHECK(ledc_channel_config(&ch_conf));
         }
 
-        StopInternal(true);
-
         esp_timer_create_args_t stop_args = {};
         stop_args.callback = &L298NMotorDriver::StopTimerCallback;
         stop_args.arg = this;
         stop_args.name = "l298n_auto_stop";
         ESP_ERROR_CHECK(esp_timer_create(&stop_args, &stop_timer_));
+
+        StopInternal(true);
 
         esp_timer_create_args_t gesture_args = {};
         gesture_args.callback = &L298NMotorDriver::TalkGestureTimerCallback;
@@ -264,15 +261,13 @@ public:
         ESP_ERROR_CHECK(esp_timer_create(&gesture_args, &talk_gesture_timer_));
         ESP_ERROR_CHECK(esp_timer_start_periodic(talk_gesture_timer_, 2400000ULL));
 
-        ESP_LOGI(TAG, "L298N PWM motor driver initialized (GPIO %d, %d, %d, %d, speed %d%%)",
-                 MOTOR_IN1_GPIO, MOTOR_IN2_GPIO, MOTOR_IN3_GPIO, MOTOR_IN4_GPIO, kDefaultSpeedPercent);
+        ESP_LOGI(TAG, "L298N PWM motor driver initialized (speed %d%%)", kDefaultSpeedPercent);
     }
 
     void SetSpeedPercent(int percent) {
         if (percent < 20) percent = 20;
         if (percent > 100) percent = 100;
         speed_duty_.store((percent * kPwmMaxDuty) / 100);
-        ESP_LOGI(TAG, "Motor speed set to %d%% (duty=%d)", percent, speed_duty_.load());
     }
 
     int GetSpeedPercent() const {
@@ -292,7 +287,7 @@ public:
     void CancelRoutine() {
         if (routine_running_.load()) {
             routine_cancel_.store(true);
-            for (int i = 0; i < 20 && routine_running_.load(); ++i) {
+            for (int i = 0; i < 80 && routine_running_.load(); ++i) {
                 vTaskDelay(pdMS_TO_TICKS(25));
             }
         }
@@ -301,35 +296,30 @@ public:
     void Stop() {
         CancelRoutine();
         StopInternal(true);
-        ESP_LOGI(TAG, "Motors: STOP");
     }
 
     void Forward(int duration_ms) {
         CancelRoutine();
         SetPins(1, 0, 1, 0);
         ScheduleAutoStop(duration_ms, true);
-        ESP_LOGI(TAG, "Motors: FORWARD (%d ms)", duration_ms);
     }
 
     void Backward(int duration_ms) {
         CancelRoutine();
         SetPins(0, 1, 0, 1);
         ScheduleAutoStop(duration_ms, true);
-        ESP_LOGI(TAG, "Motors: BACKWARD (%d ms)", duration_ms);
     }
 
     void TurnLeft(int duration_ms) {
         CancelRoutine();
         SetPins(0, 1, 1, 0);
         ScheduleAutoStop(duration_ms, true);
-        ESP_LOGI(TAG, "Motors: TURN LEFT (%d ms)", duration_ms);
     }
 
     void TurnRight(int duration_ms) {
         CancelRoutine();
         SetPins(1, 0, 0, 1);
         ScheduleAutoStop(duration_ms, true);
-        ESP_LOGI(TAG, "Motors: TURN RIGHT (%d ms)", duration_ms);
     }
 
     void StartDance(const std::string& style, Display* display) {
@@ -355,22 +345,19 @@ public:
             }
             drv->StopInternal(true);
 
-            // Multi-step choreographed dance with cheerful music notes!
             static const MusicNote kPartySteps[] = {
-                {523, 220, 3}, {659, 220, 4}, {784, 220, 3}, {1047, 260, 4},  // Wiggle L-R-L-R
-                {784, 220, 1}, {659, 220, 2}, {784, 220, 1}, {523, 260, 2},   // Forward-Back bounce
-                {587, 240, 3}, {698, 240, 3}, {880, 240, 3}, {1047, 300, 0},  // Spin Left + pause
-                {1047, 240, 4}, {880, 240, 4}, {698, 240, 4}, {587, 300, 0},  // Spin Right + pause
-                {659, 180, 3}, {784, 180, 4}, {880, 180, 3}, {1047, 320, 1},  // Fast wiggle + step
-                {880, 180, 2}, {1047, 380, 0},                                 // Step back + finale
+                {523, 220, 3}, {659, 220, 4}, {784, 220, 3}, {1047, 260, 4},
+                {784, 220, 1}, {659, 220, 2}, {784, 220, 1}, {523, 260, 2},
+                {587, 240, 3}, {698, 240, 3}, {880, 240, 3}, {1047, 300, 0},
+                {1047, 240, 4}, {880, 240, 4}, {698, 240, 4}, {587, 300, 0},
+                {659, 180, 3}, {784, 180, 4}, {880, 180, 3}, {1047, 320, 1},
+                {880, 180, 2}, {1047, 380, 0},
             };
-
             static const MusicNote kSpinSteps[] = {
                 {523, 250, 3}, {659, 250, 3}, {784, 250, 3}, {1047, 350, 3},
                 {1047, 250, 4}, {784, 250, 4}, {659, 250, 4}, {523, 350, 4},
                 {659, 200, 1}, {784, 200, 2}, {1047, 350, 0},
             };
-
             static const MusicNote kRobotSteps[] = {
                 {440, 260, 1}, {0, 90, 0}, {554, 260, 3}, {0, 90, 0},
                 {659, 260, 2}, {0, 90, 0}, {880, 260, 4}, {0, 90, 0},
@@ -404,7 +391,7 @@ public:
             }
             drv->routine_running_.store(false);
             vTaskDelete(nullptr);
-        }, "robot_dance", 4096, ctx, 4, nullptr);
+        }, "robot_dance", 6144, ctx, 4, nullptr);
 
         if (ok != pdPASS) {
             delete ctx;
@@ -436,13 +423,13 @@ public:
 
             for (int leg = 0; leg < 4; ++leg) {
                 if (drv->routine_cancel_.load()) break;
-                drv->ApplyRoutineAction(1);  // Forward
+                drv->ApplyRoutineAction(1);
                 PlayTonePcm(523 + leg * 60, 140);
                 for (int t = 0; t < 6 && !drv->routine_cancel_.load(); ++t) {
                     vTaskDelay(pdMS_TO_TICKS(100));
                 }
                 if (drv->routine_cancel_.load()) break;
-                drv->ApplyRoutineAction(4);  // Turn right ~90 deg
+                drv->ApplyRoutineAction(4);
                 vTaskDelay(pdMS_TO_TICKS(360));
             }
 
@@ -452,7 +439,7 @@ public:
             }
             drv->routine_running_.store(false);
             vTaskDelete(nullptr);
-        }, "robot_patrol", 4096, ctx, 4, nullptr);
+        }, "robot_patrol", 6144, ctx, 4, nullptr);
 
         if (ok != pdPASS) {
             delete ctx;
@@ -497,7 +484,7 @@ public:
                 vTaskDelay(pdMS_TO_TICKS(notes[i].duration_ms + 30));
             }
             vTaskDelete(nullptr);
-        }, "robot_melody", 3072, ctx, 3, nullptr);
+        }, "robot_melody", 5120, ctx, 3, nullptr);
 
         if (ok != pdPASS) {
             delete ctx;
@@ -554,7 +541,6 @@ private:
         ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel_, true));
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
 
-        // Fix: PocketOledDisplay expects 4 arguments (mirror flags removed)
         display_ = new PocketOledDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT);
     }
 
@@ -564,12 +550,7 @@ private:
         mcp_server.AddTool(
             "self.chassis.move",
             "Move the 2-wheel robot car using L298N motor driver.\n"
-            "Supported actions:\n"
-            "- forward: Move forward a short step (or specify distance_cm)\n"
-            "- backward: Move backward a short step (or specify distance_cm)\n"
-            "- turn_left: Turn strictly left in place (or specify angle_deg)\n"
-            "- turn_right: Turn strictly right in place (or specify angle_deg)\n"
-            "- stop: Stop immediately\n"
+            "Supported actions: forward, backward, turn_left, turn_right, stop.\n"
             "Optional distance_cm (1..300) for forward/backward, angle_deg (15..360) for turns, "
             "or duration_ms (0 to keep moving until stop, -1 for default short step, max 1000 ms).",
             PropertyList({
@@ -624,7 +605,7 @@ private:
                     return std::string("Stopped");
                 }
 
-                return false;
+                return std::string("Unknown action. Use forward, backward, turn_left, turn_right or stop");
             });
 
         mcp_server.AddTool(
@@ -712,17 +693,15 @@ private:
     }
 
 protected:
+    // Restart fix: do NOT force WIFI_PS_NONE (it raises average current and causes
+    // brownout resets on the C3 when joining Wi-Fi). Keep TX power moderate instead.
     void OnNetworkEvent(NetworkEvent event, const std::string& data = "") override {
         WifiBoard::OnNetworkEvent(event, data);
-        if (event == NetworkEvent::WifiConfigModeEnter) {
-            // Ensure ESP32-C3 SuperMini AP is immediately visible on mobile phones
-            esp_wifi_set_ps(WIFI_PS_NONE);
-            esp_wifi_set_max_tx_power(52);  // 13 dBm prevents C3 SuperMini RF/LDO brownout
-            esp_wifi_set_bandwidth(WIFI_IF_AP, WIFI_BW_HT20);
-            esp_wifi_set_protocol(WIFI_IF_AP, WIFI_PROTOCOL_11B | WIFI_PROTOCOL_11G | WIFI_PROTOCOL_11N);
-        } else if (event == NetworkEvent::Connecting || event == NetworkEvent::Connected) {
-            esp_wifi_set_ps(WIFI_PS_NONE);
-            esp_wifi_set_max_tx_power(52);
+        if (event == NetworkEvent::WifiConfigModeEnter ||
+            event == NetworkEvent::Connecting ||
+            event == NetworkEvent::Connected) {
+            // 40 = 10 dBm (units of 0.25 dBm). Errors are ignored on purpose.
+            esp_wifi_set_max_tx_power(40);
         }
     }
 
