@@ -1,4 +1,3 @@
-
 #include "application.h"
 #include "audio/codecs/no_audio_codec.h"
 #include "config.h"
@@ -138,7 +137,7 @@ void PlayTonePcm(int freq_hz, int duration_ms) {
     }
     Application::GetInstance().GetAudioService().PlayPcm(pcm.data(), pcm.size(), kSampleRate);
 }
-Part 2: paste this directly after Part 1 (same file, continue below PlayTonePcm).
+Instructions (do not copy this line into the file): paste the code block below straight after the code block above.
 class L298NMotorDriver {
 private:
     static constexpr ledc_mode_t kPwmMode = LEDC_LOW_SPEED_MODE;
@@ -541,7 +540,7 @@ private:
         ESP_ERROR_CHECK(esp_lcd_panel_invert_color(panel_, true));
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
 
-        display_ = new PocketOledDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+        display_ = new PocketOledDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT, false, false);
     }
 
     void InitializeMcpTools() {
