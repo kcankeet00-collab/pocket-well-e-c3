@@ -12,7 +12,6 @@
 #include <esp_lcd_panel_vendor.h>
 #include <esp_log.h>
 #include <esp_timer.h>
-#include <esp_wifi.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
@@ -541,7 +540,8 @@ private:
         ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_, true));
 
         // The header expects 6 arguments: (io, panel, width, height, mirror_x, mirror_y).
-        display_ = new PocketOledDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT, false, false);
+        display_ = new PocketOledDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT,
+                                     DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
     }
 
     void InitializeMcpTools() {
@@ -690,19 +690,6 @@ private:
                 EnterWifiConfigMode();
                 return std::string("Entering Wi-Fi configuration mode");
             });
-    }
-
-protected:
-    // Restart fix: do NOT force WIFI_PS_NONE (it raises average current and causes
-    // brownout resets on the C3 when joining Wi-Fi). Keep TX power moderate instead.
-    void OnNetworkEvent(NetworkEvent event, const std::string& data = "") override {
-        WifiBoard::OnNetworkEvent(event, data);
-        if (event == NetworkEvent::WifiConfigModeEnter ||
-            event == NetworkEvent::Connecting ||
-            event == NetworkEvent::Connected) {
-            // 40 = 10 dBm (units of 0.25 dBm). Errors are ignored on purpose.
-            esp_wifi_set_max_tx_power(40);
-        }
     }
 
 public:
